@@ -39,25 +39,16 @@ def cut_mask(theta, cut):
     )
 
 
-def make_cuts(results, lens_cats, random_cats, output_path):
-    """Calculate and save cuts without changing any measured arrays."""
-    if not results:
-        raise ValueError("No lens-source measurements available for angular cuts")
+def make_cuts(boost_results, output_path):
+    """Calculate and save cuts from the already computed boost factors."""
+    if not boost_results:
+        raise ValueError("No boost factors available for angular cuts")
     cuts = {}
     entries = []
-    for (lens, source), (theta, _, _, _, ng, rg) in results.items():
-        lens_sum = lens_cats[lens].sumw
-        random_sum = random_cats[lens].sumw
-        if not np.isfinite(lens_sum) or not np.isfinite(random_sum) or lens_sum <= 0 or random_sum <= 0:
-            raise ValueError(f"Invalid catalogue weight for {lens}, source {source}")
-        lens_weight = np.asarray(ng.weight, dtype=float) / lens_sum
-        random_weight = np.asarray(rg.weight, dtype=float) / random_sum
-        valid = (
-            np.isfinite(lens_weight) & np.isfinite(random_weight)
-            & (lens_weight > 0) & (random_weight > 0)
-        )
-        boost = np.full(lens_weight.shape, np.nan)
-        np.divide(lens_weight, random_weight, out=boost, where=valid)
+    for (lens, source), result in boost_results.items():
+        theta = np.asarray(result["r"], dtype=float)
+        boost = np.asarray(result["boost"], dtype=float)
+        valid = np.isfinite(boost) & (boost > 0)
         theta_min = determine_cut(theta, boost)
         cut = {
             "lens": lens,

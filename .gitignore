@@ -6,6 +6,7 @@ __pycache__/
 # Generierte Daten, Modelle und MCMC-Ergebnisse bleiben lokal.
 /Footprint/Overlap/*.npz
 /G2L/onecov_run/output/
+/G2L/theta_cuts.json
 /Modelling/NN_GM/
 /Modelling/gm_emulator.npz
 /Modelling/theory_results.npz

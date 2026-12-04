@@ -1,7 +1,8 @@
-"""MCMC ueber alle Lens-Source-Kombinationen (Kosmologie + HOD je Lens-Bin).
+"""MCMC fuer einen Lens-Bin (5 Kosmologie- + 5 HOD-Parameter) mit Winkelgrenzen aus G2L/theta_cuts.json.
 
 Aufruf (Env MA):
-    python run_mcmc.py --out chain_A.npz --nwalkers 96 --nsteps 3000 --nproc 16
+    python run_mcmc.py --lens LRG_0.6-0.8 --nsteps 15000 --nproc 20
+Ohne --lens werden alle Lens-Bins gemeinsam gefittet (30 Parameter).
 Fortsetzen: gleicher Befehl, vorhandene --out wird weitergefuehrt.
 """
 import argparse, os, sys, tempfile, time
@@ -16,9 +17,10 @@ import g2l_nn as g
 import emcee
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--out", default="chain.npz")
-ap.add_argument("--nwalkers", type=int, default=96)
-ap.add_argument("--nsteps", type=int, default=3000)
+ap.add_argument("--lens", default=None, help="Lens-Bin, z. B. LRG_0.6-0.8")
+ap.add_argument("--out", default=None, help="Standard: chain_lens_<lens>.npz")
+ap.add_argument("--nwalkers", type=int, default=40)
+ap.add_argument("--nsteps", type=int, default=15000)
 ap.add_argument("--nproc", type=int, default=16)
 ap.add_argument("--checkpoint", type=int, default=50)
 ap.add_argument("--theta-min", type=float, default=None)
@@ -26,8 +28,11 @@ ap.add_argument("--theta-max", type=float, default=None)
 ap.add_argument("--no-opt", action="store_true")
 ap.add_argument("--seed", type=int, default=1)
 args = ap.parse_args()
+if args.out is None:
+    args.out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            f"chain_lens_{args.lens}.npz" if args.lens else "chain_all.npz")
 
-data, theory, space, post = g.build(args.theta_min, args.theta_max)
+data, theory, space, post = g.build(args.theta_min, args.theta_max, lens=args.lens)
 
 
 def lnprob(x):
@@ -63,7 +68,8 @@ def save_checkpoint(path, chain, lnp):
         try:
             np.savez(tmp, chain=chain, lnprob=lnp, names=np.array(space.names),
                      labels=np.array(space.labels), lo=space.lo, hi=space.hi,
-                     combos=np.array([f"{a}|{b}" for a, b in data.combos]))
+                     combos=np.array([f"{a}|{b}" for a, b in data.combos]),
+                     lens=np.array(args.lens or ""))
             tmp.flush()
             os.fsync(tmp.fileno())
         except BaseException:

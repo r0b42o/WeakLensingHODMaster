@@ -10,6 +10,7 @@ Zwei Emulator-Varianten (automatisch erkannt an der Zahl der NN-Eingaenge):
   * 10 Eingaenge (Variante A, alt): NN nur bei z=0, es wird mit D(z)^2 skaliert (nur grobe Naeherung).
 """
 import glob
+import json
 import os
 import re
 
@@ -30,6 +31,7 @@ EMU_FILE_Z0 = f"{BASE}/Modelling/gm_emulator.npz"
 EMU_FILE = EMU_FILE_Z if os.path.exists(EMU_FILE_Z) else EMU_FILE_Z0
 MEAS_FILE = f"{BASE}/Modelling/Compare/ggl_measurements.npz"
 COV_FILE = f"{BASE}/G2L/onecov_run/output/covariance_list.dat"
+THETA_CUTS_FILE = f"{BASE}/G2L/theta_cuts.json"  # erzeugt von G2LShearProfile.ipynb
 
 # Reihenfolge der Lens-Bins in der OneCovariance-Rechnung (Index 1..5, siehe G2LShearProfile.ipynb)
 ONECOV_LENS_ORDER = ["BGS_0.1-0.2", "BGS_0.2-0.3", "BGS_0.3-0.4", "LRG_0.4-0.6", "LRG_0.6-0.8"]
@@ -49,12 +51,18 @@ PRIOR_COSMO = {"Om_c": (0.1, 0.5), "Om_b": (0.03, 0.07), "h": (0.55, 0.85),
 # Massen: flach in log10(M) ueber das Trainingsintervall (Mth 1e10-1e15, Mprime 1e10-1e17)
 PRIOR_HOD = {"alpha": (0.0, 1.0), "sigma": (0.01, 1.0), "log10_Mth": (10.0, 15.0),
              "log10_Mprime": (10.0, 17.0), "beta": (0.1, 2.0)}
+# Gauss-Priors aus Planck 2018 (TT,TE,EE+lowE+lensing, base LCDM): h und n_s direkt,
+# Om_c = Omega_c h^2 / h^2 und Om_b = Omega_b h^2 / h^2 mit Omega_c h^2 = 0.1200 +- 0.0012,
+# Omega_b h^2 = 0.02237 +- 0.00015; Fehler gaussisch propagiert, Korrelationen ignoriert (konservativ).
+# sigma_8 bleibt flach. Die flachen Grenzen oben (Trainingsbereich) gelten weiterhin als harte Grenzen.
+PRIOR_GAUSS = {"Om_c": (0.2645, 0.0050), "Om_b": (0.0493, 0.0009),
+               "h": (0.6736, 0.0054), "n_s": (0.9649, 0.0042)}
 Z_TRAIN_RANGE = (0.0, 1.1)  # z-Intervall des Trainingsdatensatzes (GenerateNNTrainData.py)
 LABEL_COSMO = [r"$\Omega_c$", r"$\Omega_b$", r"$h$", r"$\sigma_8$", r"$n_s$"]
 LABEL_HOD = [r"$\alpha$", r"$\sigma$", r"$\log M_{\rm th}$", r"$\log M'$", r"$\beta$"]
 
-# Fiduzialer Startpunkt (alte Einzelkonfiguration aus G2LTheory)
-FIDUCIAL_COSMO = [0.28, 0.05, 0.67, 0.8, 0.96]
+# Fiduzialer Startpunkt (Planck-2018-Kosmologie, HOD wie bisher)
+FIDUCIAL_COSMO = [0.2645, 0.0493, 0.6736, 0.8111, 0.9649]  # Planck 2018
 FIDUCIAL_HOD = [1.0, 0.2, 12.0, np.log10(20e12), 1.0]
 
 
@@ -83,6 +91,18 @@ class ParamSpace:
 
     def fiducial(self):
         return np.array(FIDUCIAL_COSMO + FIDUCIAL_HOD * self.n_lens, dtype=float)
+
+    def lnprior(self, theta):
+        """Flache harte Grenzen plus Gauss-Priors auf Om_c, Om_b, h, n_s (ohne Normierung)."""
+        if not self.in_prior(theta):
+            return -np.inf
+        theta = np.asarray(theta, dtype=float)
+        lp = 0.0
+        for j, name in enumerate(COSMO_NAMES):
+            if name in PRIOR_GAUSS:
+                mu, sig = PRIOR_GAUSS[name]
+                lp -= 0.5 * ((theta[j] - mu) / sig) ** 2
+        return lp
 
     def draw_prior(self, n, rng=None):
         rng = np.random.default_rng(rng)
@@ -336,33 +356,58 @@ class G2LTheory:
 # ---------------------------------------------------------------------------
 # Daten + Kovarianz
 # ---------------------------------------------------------------------------
+def load_theta_cuts(path=THETA_CUTS_FILE):
+    """{(lens_name_mit_Unterstrich, source_bin): (theta_min, theta_max)} in arcmin; theta_min None = unbrauchbar."""
+    with open(path) as f:
+        entries = json.load(f)["combinations"]
+    return {(e["lens"].replace(" ", "_"), int(e["source_bin"])):
+            (e["theta_min_arcmin"], e["theta_max_arcmin"]) for e in entries}
+
+
 class GGLData:
     """gamma_t-Messungen und volle OneCovariance-Kovarianz (theta und Bins) fuer alle Kombinationen."""
 
     def __init__(self, meas_file=MEAS_FILE, cov_file=COV_FILE, theta_min=None, theta_max=None,
-                 lens_order=ONECOV_LENS_ORDER):
+                 lens_order=ONECOV_LENS_ORDER, lens=None, cuts_file=THETA_CUTS_FILE):
+        """lens: nur diesen Lens-Bin verwenden (None = alle).
+        cuts_file: Winkelgrenzen je Kombination (None = keine). Punkte ausserhalb von
+        [theta_min, theta_max] einer Kombination gehen weder in Daten noch in Kovarianz ein."""
         meas = np.load(meas_file)
+        cuts = load_theta_cuts(cuts_file) if cuts_file else None
         self.combos, self.theta, self.gt, self.sig_diag, self.slices = [], [], [], [], []
         masks, pos = [], 0
         for key in meas.files:
             if not key.startswith("gammat_"):
                 continue
-            lens, sb = key[len("gammat_"):].rsplit("_S", 1)
-            th = meas[f"theta_{lens}_S{sb}"]
+            lens_key, sb = key[len("gammat_"):].rsplit("_S", 1)
+            if lens is not None and lens_key != lens:
+                continue
+            th = meas[f"theta_{lens_key}_S{sb}"]
             m = np.ones(th.size, bool)
+            if cuts is not None:
+                if (lens_key, int(sb)) not in cuts:
+                    raise KeyError(f"Keine Winkelgrenzen fuer {(lens_key, int(sb))} in {cuts_file}. "
+                                   "G2LShearProfile.ipynb neu ausfuehren.")
+                lo, hi = cuts[(lens_key, int(sb))]
+                if lo is None:
+                    continue
+                # kleine relative Toleranz: Grenzen stammen aus denselben float-Werten
+                m &= (th >= lo * (1 - 1e-9)) & (th <= hi * (1 + 1e-9))
             if theta_min is not None:
                 m &= th >= theta_min
             if theta_max is not None:
                 m &= th <= theta_max
             if not m.any():
                 continue
-            self.combos.append((lens, int(sb)))
+            self.combos.append((lens_key, int(sb)))
             masks.append(m)
             self.theta.append(th[m])
             self.gt.append(meas[key][m])
-            self.sig_diag.append(meas[f"sigma_onecov_{lens}_S{sb}"][m])
+            self.sig_diag.append(meas[f"sigma_onecov_{lens_key}_S{sb}"][m])
             self.slices.append(slice(pos, pos + int(m.sum())))
             pos += int(m.sum())
+        if not self.combos:
+            raise ValueError(f"Keine Datenpunkte nach Winkelgrenzen (lens={lens})")
         self.lens_names = list(dict.fromkeys(l for l, _ in self.combos))
         self.d = np.concatenate(self.gt)
         self.sig = np.concatenate(self.sig_diag)
@@ -409,7 +454,7 @@ class GGLData:
 
 
 class G2LPosterior:
-    """ln p(theta | Daten) mit flachen Priors und Gauss-Likelihood mit voller Kovarianz."""
+    """ln p(theta | Daten): Priors aus ParamSpace.lnprior und Gauss-Likelihood mit voller Kovarianz."""
 
     def __init__(self, data, theory, space):
         self.data, self.theory, self.space = data, theory, space
@@ -418,19 +463,22 @@ class G2LPosterior:
         return -0.5 * self.data.chi2(self.theory.model_vector(theta, self.space))
 
     def __call__(self, theta):
-        if not self.space.in_prior(theta):
+        lp = self.space.lnprior(theta)
+        if not np.isfinite(lp):
             return -np.inf
         try:
             ll = self.lnlike(theta)
         except Exception:
             return -np.inf
-        return ll if np.isfinite(ll) else -np.inf
+        return lp + ll if np.isfinite(ll) else -np.inf
 
 
-def build(theta_min=None, theta_max=None, **theory_kwargs):
-    """Alles zusammenbauen: Daten, Theorie, Parameterraum, Posterior."""
+def build(theta_min=None, theta_max=None, lens=None, cuts_file=THETA_CUTS_FILE, **theory_kwargs):
+    """Alles zusammenbauen: Daten, Theorie, Parameterraum, Posterior.
+
+    lens: nur diesen Lens-Bin fitten (5 Kosmologie- + 5 HOD-Parameter)."""
     zs, n_lenses, n_sources = load_nz()
-    data = GGLData(theta_min=theta_min, theta_max=theta_max)
+    data = GGLData(theta_min=theta_min, theta_max=theta_max, lens=lens, cuts_file=cuts_file)
     theory = G2LTheory(data.combos, data.theta, zs, n_lenses, n_sources, **theory_kwargs)
     space = ParamSpace(data.lens_names)
     return data, theory, space, G2LPosterior(data, theory, space)
