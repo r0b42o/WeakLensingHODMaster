@@ -14,5 +14,6 @@ __pycache__/
 /Modelling/Compare/*_result.ipynb
 /Modelling/chain*.npz
 /Modelling/mcmc*.log
+/Modelling/mcmc_runs/
 /Modelling/backup_nb/
 /plots.png
