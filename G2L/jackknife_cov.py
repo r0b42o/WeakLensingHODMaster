@@ -62,6 +62,7 @@ def jackknife_covariance(
     lens_ra, lens_dec, src_ra, src_dec, src_g1, src_g2,
     config, src_w=None, rand_ra=None, rand_dec=None,
     m_calibration=1.0, mask_path=DEFAULT_MASK, npatch=DEFAULT_NPATCH,
+    include_cross_covariance=False,
 ):
     """Jackknife-Kovarianz von gamma_t (und gamma_x) fuer ein Lens/Source-Paar.
 
@@ -72,7 +73,9 @@ def jackknife_covariance(
 
     config: TreeCorr-Dict (nbins, min_sep, max_sep, sep_units).
     Rueckgabe dict: r, gamma_t, gamma_x, cov (nbins x nbins), sigma, npatch,
-    cov_lens, cov_rand (nur mit Randoms).
+    cov_lens, cov_rand (nur mit Randoms). Optional enthalten cov_x und
+    cov_lens_x die Kreuzschub-Kovarianzen des korrigierten bzw. reinen
+    Lens-Signals; gamma_lens_x ist das zugehoerige reine Lens-Signal.
     """
     nside_mask, nest, pixels = load_mask_pixels(mask_path)
     starts = make_patch_edges(nside_mask, nest, pixels, npatch)
@@ -121,6 +124,16 @@ def jackknife_covariance(
         "sigma": np.sqrt(np.diag(cov)),
         "npatch": npatch,
     }
+    if include_cross_covariance:
+        out["cov_x"] = treecorr.estimate_multi_cov(
+            corrs, "jackknife", func=f_x, cross_patch_weight="match"
+        )
+        out["gamma_lens_x"] = m_calibration * ng.xi_im
+        out["cov_lens_x"] = treecorr.estimate_multi_cov(
+            [ng], "jackknife",
+            func=lambda cs: m_calibration * cs[0].xi_im,
+            cross_patch_weight="match",
+        )
     out["cov_lens"] = m_calibration ** 2 * ng.estimate_cov("jackknife", cross_patch_weight="match")
     if rand_ra is not None:
         out["cov_rand"] = m_calibration ** 2 * rg.estimate_cov("jackknife", cross_patch_weight="match")
