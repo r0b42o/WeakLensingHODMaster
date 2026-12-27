@@ -13,6 +13,8 @@ import glob
 import json
 import os
 import re
+import warnings
+from dataclasses import dataclass, field
 
 import numpy as np
 import pyccl as ccl
@@ -208,6 +210,37 @@ def _interp_extrap(x, xp, fp):
     return out
 
 
+@dataclass
+class ModelCorrections:
+    """Optionale residuale Korrekturen; alle Standardwerte sind neutral.
+
+    Pro Source-Bin: residual_m, delta_z. Pro (Lens, Source): dilution,
+    residual_boost und blending; diese Werte duerfen auch Funktionen von
+    theta in Bogenminuten sein. ia_amplitude ist die NLA-Amplitude.
+    """
+
+    residual_m: dict = field(default_factory=dict)
+    delta_z: dict = field(default_factory=dict)
+    ia_amplitude: float = 0.0
+    dilution: dict = field(default_factory=dict)
+    residual_boost: dict = field(default_factory=dict)
+    blending: dict = field(default_factory=dict)
+
+
+class ModelCorrectionError(ValueError):
+    """Unzulaessige Konfiguration oder Berechnung eines Modellbeitrags."""
+
+
+def _correction_scalar(value, name):
+    try:
+        value = float(value)
+    except (TypeError, ValueError) as error:
+        raise ModelCorrectionError(f"{name}: eine endliche Zahl wird benoetigt.") from error
+    if not np.isfinite(value):
+        raise ModelCorrectionError(f"{name}: eine endliche Zahl wird benoetigt.")
+    return value
+
+
 # ---------------------------------------------------------------------------
 # Theorie
 # ---------------------------------------------------------------------------
@@ -220,12 +253,36 @@ class G2LTheory:
 
     def __init__(self, combos, thetas_arcmin, zs, n_lenses, n_sources, emulator=None,
                  ell_range=(0.5, 3e6), n_ell_coarse=110, n_ell_fine=12000, dz_lens=0.004,
-                 taper=100.0, growth_scaling=True):
+                 taper=100.0, growth_scaling=True, corrections=None):
         self.combos = list(combos)
+        if len(self.combos) != len(thetas_arcmin):
+            raise ValueError("Jede Lens-Source-Kombination braucht ein Winkelgitter.")
         self.lens_names = list(dict.fromkeys(l for l, _ in self.combos))
         self.emu = emulator if emulator is not None else GMEmulator()
         self.zs, self.n_lenses, self.n_sources = zs, n_lenses, n_sources
         self.growth_scaling = growth_scaling
+        self.corrections = corrections if corrections is not None else ModelCorrections()
+        self.thetas_arcmin = [np.asarray(th, dtype=float) for th in thetas_arcmin]
+        for name in ("residual_m", "delta_z"):
+            unknown = set(getattr(self.corrections, name)) - set(n_sources)
+            if unknown:
+                raise ValueError(f"{name}: unbekannte Source-Bins {unknown}.")
+            unused = set(getattr(self.corrections, name)) - {s for _, s in self.combos}
+            if unused:
+                warnings.warn(f"{name}: Source-Bins {unused} werden in diesem Modell nicht verwendet.",
+                              stacklevel=2)
+        for name in ("dilution", "residual_boost", "blending"):
+            for combo in getattr(self.corrections, name):
+                if (not isinstance(combo, tuple) or len(combo) != 2
+                        or combo[0] not in n_lenses or combo[1] not in n_sources):
+                    raise ValueError(f"{name}: unbekannte Lens-Source-Kombination {combo}.")
+                if combo not in self.combos:
+                    warnings.warn(f"{name}: {combo} wird in diesem Modell nicht verwendet.", stacklevel=2)
+        _correction_scalar(self.corrections.ia_amplitude, "IA-Amplitude")
+        for src in set(s for _, s in self.combos):
+            self.source_nz(src)
+        for combo, theta in zip(self.combos, self.thetas_arcmin):
+            self._residual_factors(combo, theta)
 
         # z-Gitter der Lens-Integration (nur dort, wo n_l(z) nennenswert ist)
         zmax_l = max(zs[np.where(n > 1e-4 * n.max())[0][-1]] for n in n_lenses.values()) + 0.05
@@ -275,11 +332,27 @@ class G2LTheory:
             D = np.ones_like(self.z_l)
         return {"chi": chi, "chi_l": chi_l, "D2": D**2, "Om": Om_c + Om_b, "h": h}
 
-    def lensing_kernel(self, bg, src):
+    def source_nz(self, src):
+        """Verschobenes n(z), normiert; vorhandene Eingabe bei delta_z=0 unveraendert."""
+        ns = np.asarray(self.n_sources[src], dtype=float)
+        if (ns.shape != np.shape(self.zs) or not np.all(np.isfinite(ns))
+                or np.any(ns < 0) or TRAPZ(ns, self.zs) <= 0):
+            raise ModelCorrectionError(f"Ungueltige Source-n(z) fuer Source {src}.")
+        shift = _correction_scalar(self.corrections.delta_z.get(src, 0.0),
+                                   f"Photo-z-Verschiebung fuer Source {src}")
+        if shift == 0:
+            return ns
+        shifted = np.interp(self.zs - shift, self.zs, ns, left=0, right=0)
+        original_area, area = TRAPZ(ns, self.zs), TRAPZ(shifted, self.zs)
+        if not np.isfinite(area) or area <= 0 or abs(area / original_area - 1) > 1e-3:
+            raise ModelCorrectionError(f"Photo-z-Verschiebung fuer Source {src} schneidet n(z) am Gitterrand ab.")
+        return shifted / area
+
+    def lensing_kernel(self, bg, src, ns=None):
         """q_s(z) = 3/2 Om (1+z) / (c/H0)^2 * int_z^inf dz' n_s(z') (1 - chi(z)/chi(z')) auf dem Lens-z-Gitter."""
         chi = bg["chi"]
         inv = np.divide(1.0, chi, out=np.zeros_like(chi), where=chi > 0)
-        ns = self.n_sources[src]
+        ns = self.n_sources[src] if ns is None else ns
         cum_n = cumulative_trapezoid(ns, self.zs, initial=0)
         cum_ni = cumulative_trapezoid(ns * inv, self.zs, initial=0)
         Q = (cum_n[-1] - cum_n) - chi * (cum_ni[-1] - cum_ni)
@@ -318,8 +391,8 @@ class G2LTheory:
             pmat[i] = np.exp(_interp_extrap(np.log(self.ell_c / bg["chi_l"][i]), self.emu.lnk, ln_p))
         return pmat
 
-    def c_kg(self, pmat, bg, lens, src):
-        weight = self.w_l * self.nl_z[lens] * self.lensing_kernel(bg, src) / bg["chi_l"]
+    def c_kg(self, pmat, bg, lens, src, ns=None):
+        weight = self.w_l * self.nl_z[lens] * self.lensing_kernel(bg, src, ns) / bg["chi_l"]
         return weight @ pmat
 
     def gamma_t_from_c(self, c_coarse):
@@ -327,9 +400,56 @@ class G2LTheory:
         c_fine = np.exp(CubicSpline(self.ln_ell_c, np.log(c_coarse), axis=1)(self.ln_ell_f))
         return [K @ c for K, c in zip(self.kernels, c_fine)]
 
+    def _ia_gamma(self, pmats, bg, sources, cosmo_vals, amplitude):
+        """NLA: P_gI = -A_IA * 0.0134 * Omega_m / D(z) * P_gm."""
+        Om_c, Om_b, h, s8, ns = cosmo_vals
+        cosmo = ccl.Cosmology(Omega_c=Om_c, Omega_b=Om_b, h=h, sigma8=s8, n_s=ns)
+        a = 1 / (1 + self.z_l)
+        growth = ccl.growth_factor(cosmo, a)
+        hubble_over_c = ccl.h_over_h0(cosmo, a) * h / C_OVER_H0_H
+        results = []
+        for (lens, src), kernel in zip(self.combos, self.kernels):
+            source_z = np.interp(self.z_l, self.zs, sources[src], left=0, right=0)
+            weight = (self.w_l * self.nl_z[lens] * source_z * hubble_over_c
+                      / bg["chi_l"]**2 * (0.0134 * bg["Om"] / growth))
+            c_ia = weight @ pmats[lens]
+            if np.all(c_ia == 0):
+                results.append(np.zeros(kernel.shape[0]))
+            elif np.all(np.isfinite(c_ia)) and np.all(c_ia > 0):
+                fine = np.exp(CubicSpline(self.ln_ell_c, np.log(c_ia))(self.ln_ell_f))
+                results.append(-amplitude * (kernel @ fine))
+            else:
+                raise ModelCorrectionError(f"Ungueltiges NLA-Spektrum fuer {(lens, src)}.")
+        return results
+
+    def _correction_values(self, mapping, combo, theta, name):
+        value = mapping.get(combo, 0.0)
+        try:
+            value = value(theta) if callable(value) else value
+            value = np.asarray(value, dtype=float)
+        except (ValueError, TypeError, ArithmeticError) as error:
+            raise ModelCorrectionError(f"{name}: ungueltiger Wert fuer {combo}.") from error
+        if value.ndim > 1 or (value.ndim == 1 and value.shape != theta.shape):
+            raise ModelCorrectionError(f"{name}: unpassende Winkelwerte fuer {combo}.")
+        if not np.all(np.isfinite(value)):
+            raise ModelCorrectionError(f"{name}: nicht-endliche Werte fuer {combo}.")
+        return value
+
+    def _residual_factors(self, combo, theta):
+        m = _correction_scalar(self.corrections.residual_m.get(combo[1], 0.0),
+                               f"Shear-Bias fuer Source {combo[1]}")
+        dilution = self._correction_values(self.corrections.dilution, combo, theta, "dilution")
+        boost = self._correction_values(self.corrections.residual_boost, combo, theta, "residual_boost")
+        blending = self._correction_values(self.corrections.blending, combo, theta, "blending")
+        if m <= -1:
+            raise ModelCorrectionError(f"Ungueltiger residualer Shear-Bias fuer Source {combo[1]}.")
+        if np.any(dilution >= 1) or np.any(boost <= -1) or np.any(blending <= -1):
+            raise ModelCorrectionError(f"Ungueltiger multiplikativer Restfaktor fuer {combo}.")
+        return (1 + m) * (1 - dilution) * (1 + boost) * (1 + blending)
+
     # -- Oeffentliche Schnittstelle -------------------------------------------------
     def predict(self, cosmo_vals, hod_vals, pmats=None):
-        """Rueckgabe: (Liste gamma_t je Kombination, dict C_kg_coarse je Kombination).
+        """Rueckgabe: (korrigiertes gamma_t, dict Lensing-C_kg mit ggf. verschobenem n(z)).
 
         hod_vals: (n_lens, 5) in der Reihenfolge self.lens_names.
         pmats   : optional dict {lens: P-Matrix}, ersetzt das NN (z. B. echtes Halomodell zur Validierung)."""
@@ -343,8 +463,16 @@ class G2LTheory:
                 feats = np.hstack([np.tile(cosmo_vals, (len(self.lens_names), 1)), hod_vals])
                 ln_pk0 = self.emu.ln_pk(feats)[:, 2, :]
                 pmats = {l: self.pk_matrix(ln_pk0[i], bg) for i, l in enumerate(self.lens_names)}
-        c = np.array([self.c_kg(pmats[l], bg, l, s) for l, s in self.combos])
-        return self.gamma_t_from_c(c), dict(zip(self.combos, c))
+        sources = {s: self.source_nz(s) for _, s in self.combos}
+        c = np.array([self.c_kg(pmats[l], bg, l, s, sources[s]) for l, s in self.combos])
+        gts = self.gamma_t_from_c(c)
+        amplitude = _correction_scalar(self.corrections.ia_amplitude, "IA-Amplitude")
+        if amplitude != 0:
+            ia = self._ia_gamma(pmats, bg, sources, cosmo_vals, amplitude)
+            gts = [g + i for g, i in zip(gts, ia)]
+        for i, (combo, theta) in enumerate(zip(self.combos, self.thetas_arcmin)):
+            gts[i] = gts[i] * self._residual_factors(combo, theta)
+        return gts, dict(zip(self.combos, c))
 
     def model_vector(self, theta, space):
         cosmo_vals, hod_vals = space.split(theta)
@@ -468,6 +596,8 @@ class G2LPosterior:
             return -np.inf
         try:
             ll = self.lnlike(theta)
+        except ModelCorrectionError:
+            raise
         except Exception:
             return -np.inf
         return lp + ll if np.isfinite(ll) else -np.inf

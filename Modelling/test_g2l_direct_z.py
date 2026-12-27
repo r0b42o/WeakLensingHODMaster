@@ -119,9 +119,10 @@ class NotebookComparisonTests(unittest.TestCase):
         combos = [("BGS", 1), ("BGS", 2), ("LRG", 3)]
 
         class FakeTheory:
-            def __init__(self, combinations, theta, zs, n_lenses, n_sources, emulator):
+            def __init__(self, combinations, theta, zs, n_lenses, n_sources, emulator, corrections=None):
                 self.combos = combinations
                 self.theta = theta
+                self.corrections = corrections
                 self.lens_names = list(dict.fromkeys(lens for lens, _ in combinations))
                 self.z_l = np.array([0.1, 0.2])
                 self.ell_c = np.array([1.0, 2.0])
@@ -168,7 +169,7 @@ class NotebookComparisonTests(unittest.TestCase):
                     lens_names=["BGS"], split=lambda theta: (np.array([0.3]),
                                                               np.array([[1.0, 0.2, 12.0, 13.0, 1.0]]))),
                 "theta0": np.array([0.3]), "zs": None, "n_lenses": None,
-                "n_sources": None, "theory": SimpleNamespace(emu=None),
+                "n_sources": None, "theory": SimpleNamespace(emu=None, corrections=object()),
                 "chi2_per_combo": {("BGS", 1): (1.0, 1, 0.3),
                                    ("BGS", 2): (2.0, 1, 0.2)},
             }
@@ -198,6 +199,7 @@ class NotebookComparisonTests(unittest.TestCase):
                     self.assertEqual([len(ax.patches) for ax in validation_figures[0].axes], [2, 2])
                     self.assertEqual(len(validation_figures[1].axes[0].patches), 1)
                 self.assertEqual(context["validation_combos"], combos)
+                self.assertIs(context["validation_theory"].corrections, context["theory"].corrections)
                 self.assertEqual(set(context["pm_true"]), {"BGS", "LRG"})
                 self.assertEqual(len(context["gt_true"]), len(combos))
                 self.assertEqual(len(context["gt_nn"]), len(combos))
