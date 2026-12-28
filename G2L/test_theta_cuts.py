@@ -9,7 +9,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from theta_cuts import cut_mask, determine_cut, make_cuts, plot_cut_errorbar
+from theta_cuts import cut_mask, determine_cut, make_cuts, plot_cut_errorbar, shade_excluded_angles
 
 
 class ThetaCutsTest(unittest.TestCase):
@@ -53,6 +53,26 @@ class ThetaCutsTest(unittest.TestCase):
             self.assertEqual(cuts[("BGS", 2)]["status"], "no_valid_bin")
             self.assertIsNone(json.loads(path.read_text())["combinations"][0]["theta_min_arcmin"])
             self.assertEqual(len(seen), 1)
+
+    def test_shading_clips_outside_bounds_and_keeps_limits(self):
+        for minimum, maximum, expected in ((None, 150, [(1, 200)]),
+                                           (20, 150, [(1, 20), (150, 200)]),
+                                           (250, 300, [(1, 200)]),
+                                           (0.1, 0.5, [(1, 200)]),
+                                           (0.1, 300, [])):
+            with self.subTest(minimum=minimum, maximum=maximum):
+                fig, ax = plt.subplots()
+                ax.set_xscale("log")
+                ax.set_xlim(1, 200)
+                shade_excluded_angles(ax, {"theta_min_arcmin": minimum,
+                                           "theta_max_arcmin": maximum})
+                actual = []
+                for patch in ax.patches:
+                    vertices = patch.get_path().transformed(patch.get_patch_transform()).vertices
+                    actual.append((vertices[:, 0].min(), vertices[:, 0].max()))
+                np.testing.assert_allclose(actual, expected)
+                np.testing.assert_allclose(ax.get_xlim(), (1, 200))
+                plt.close(fig)
 
     def test_invalid_boost_inside_cut_warns(self):
         results = {("BGS", 2): {"r": [1., 2., 3.], "boost": [1., np.nan, 1.1]}}

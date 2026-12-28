@@ -106,6 +106,8 @@ class RandomLensErrorTest(unittest.TestCase):
                 },
                 "out_dir": directory,
                 "os": __import__("os"),
+                "theta_cuts": {(lens_name, 1): {"theta_min_arcmin": 2.0,
+                                                "theta_max_arcmin": 150.0}},
             }
             try:
                 with (
@@ -123,6 +125,65 @@ class RandomLensErrorTest(unittest.TestCase):
                 self.assertAlmostEqual(result["rms_jackknife_common"], np.sqrt(0.625))
                 self.assertEqual(result["n_common"], 2)
                 np.testing.assert_array_equal(result["common_mask"], [True, True, False])
+            finally:
+                plt.close("all")
+
+    def test_jackknife_plots_shade_per_source_theta_cuts(self):
+        notebook = json.loads(Path(__file__).with_name("G2LShearProfile.ipynb").read_text())
+        cells = {cell["id"]: "".join(cell["source"]) for cell in notebook["cells"]}
+        name = "BGS"
+        radii = np.array([2.0, 20.0, 120.0, 200.0])
+        jk = {"r": radii, "gamma_t": np.ones(4), "sigma": np.ones(4),
+              "cov": np.eye(4), "npatch": 100}
+        cuts = {
+            (name, 1): {"theta_min_arcmin": 20.0, "theta_max_arcmin": 150.0},
+            (name, 2): {"theta_min_arcmin": None, "theta_max_arcmin": 150.0},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "covariance_list.dat"
+            with path.open("w") as file:
+                for source in (1, 2):
+                    for i, t1 in enumerate(radii):
+                        for j, t2 in enumerate(radii):
+                            file.write(f"ggl {t1} {t2} 0 0 1 {source} 1 {source} {int(i == j)}\n")
+            context = {
+                "allowed_bgs_combinations": {name: [1, 2]},
+                "allowed_lrg_combinations": {},
+                "jk_samples": {"BGS": {"allowed": {name: [1, 2]}}},
+                "ggl_results": {(name, s): (radii, np.ones(4), None, None, None, None)
+                                for s in (1, 2)},
+                "jk_results": {(name, s): jk for s in (1, 2)},
+                "onecov_lens_bins": [("BGS", name, None)],
+                "onecov_sigma": {(1, s): (radii, np.ones(4)) for s in (1, 2)},
+                "kids_m_calibration": {1: 1.0, 2: 1.0},
+                "theta_cuts": cuts,
+                "JK_THETA_MAX": 100.0,
+                "out_dir": directory,
+                "os": __import__("os"),
+            }
+            figures = []
+            try:
+                with patch.object(plt, "show", side_effect=lambda: figures.append(plt.gcf())), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    for cell_id in ("d3e4f5a6onecovplt", "jk-compare-code"):
+                        exec(compile(cells[cell_id], cell_id, "exec"), context)
+
+                self.assertEqual(len(figures), 4)
+                for fig in figures[:3]:
+                    self.assertIn("Jackknife unzuverlässig für Winkel > 100 arcmin",
+                                  fig._suptitle.get_text())
+                    first, second = fig.axes
+                    self.assertEqual(len(first.patches), 2)
+                    self.assertEqual(len(second.patches), 1)
+                    def bounds(patch):
+                        points = patch.get_path().transformed(patch.get_patch_transform()).vertices
+                        return np.min(points[:, 0]), np.max(points[:, 0])
+                    low, high = map(bounds, first.patches)
+                    self.assertAlmostEqual(low[1], 20.0)
+                    self.assertAlmostEqual(high[0], 150.0)
+                    self.assertLess(low[1], 120.0)
+                    self.assertGreater(high[0], 120.0)
+                    np.testing.assert_allclose(bounds(second.patches[0]), second.get_xlim())
             finally:
                 plt.close("all")
 

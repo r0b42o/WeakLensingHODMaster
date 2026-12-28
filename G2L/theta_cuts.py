@@ -91,3 +91,18 @@ def plot_cut_errorbar(ax, theta, y, cut, *, yerr=None, x=None, **kwargs):
     grey.update(color="0.65", ecolor="0.65", linestyle="none", alpha=0.7, label="_nolegend_")
     ax.errorbar(x[~mask], y[~mask], yerr=None if errors is None else errors[..., ~mask], **grey)
     return line
+
+
+def shade_excluded_angles(ax, cut):
+    """Shade the excluded angular intervals without changing the displayed limits."""
+    lo, hi = ax.get_xlim()
+    theta_min = cut["theta_min_arcmin"]
+    theta_max = cut["theta_max_arcmin"]
+    if theta_min is None:
+        ax.axvspan(lo, hi, color="0.85", alpha=0.5, zorder=0)
+    else:
+        if lo < theta_min:
+            ax.axvspan(lo, min(theta_min, hi), color="0.85", alpha=0.5, zorder=0)
+        if theta_max < hi:
+            ax.axvspan(max(theta_max, lo), hi, color="0.85", alpha=0.5, zorder=0)
+    ax.set_xlim(lo, hi)
