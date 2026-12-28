@@ -1,4 +1,8 @@
-/G3LHalo_python
+/G3LHalo_python/*
+!/G3LHalo_python/WeakLensingHOD/
+/G3LHalo_python/WeakLensingHOD/*
+!/G3LHalo_python/WeakLensingHOD/*.py
+!/G3LHalo_python/WeakLensingHOD/*.ipynb
 /OneCovariance
 __pycache__/
 .ipynb_checkpoints/
